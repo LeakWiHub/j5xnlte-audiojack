@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0
+     Static RRO for the framework: the headset jack of this kernel is an input device (msm8916-1mic Headset Jack,
+     SW_HEADPHONE_INSERT), there is no switch/h2w class, so WiredAccessoryManager must read the jack from input events. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.j5xnlte.overlay.audiojack">
+    <overlay android:targetPackage="android" android:isStatic="true" android:priority="10" />
+    <application android:hasCode="false" />
+</manifest>

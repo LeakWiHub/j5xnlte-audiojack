@@ -1,0 +1,139 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Recovery installer / uninstaller for j5xnlte-audiojack (adb sideload / Apply update). The zip carries a file "action"
+# containing "install" or "uninstall". Nothing is changed unless the vendor tree is mounted rw and looks like one.
+# Test hooks (host only): J5_TEST_VENDOR=<dir> uses that dir instead of /vendor, J5_TEST_PAYLOAD=<dir> instead of unzip.
+OUTFD=$2
+ZIPFILE=$3
+ui_print() {
+  if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+    echo "ui_print $1" >> "/proc/self/fd/$OUTFD"; echo "ui_print" >> "/proc/self/fd/$OUTFD"
+  else
+    echo "$1"
+  fi
+}
+abort() { ui_print "ERROR: $1"; ui_print "Nothing more was changed."; exit 1; }
+
+W=${J5_TEST_PAYLOAD:-/tmp/j5x-audiojack-zip}
+if [ -z "$J5_TEST_PAYLOAD" ]; then
+  rm -rf "$W"; mkdir -p "$W"
+  unzip -o "$ZIPFILE" -d "$W" >/dev/null 2>&1 || abort "cannot unpack the zip"
+fi
+ACTION=$(cat "$W/action" 2>/dev/null)
+
+if [ -n "$J5_TEST_VENDOR" ]; then
+  V=$J5_TEST_VENDOR
+else
+  V=/vendor
+  grep -q " /vendor " /proc/mounts || mount /vendor 2>/dev/null
+  if ! grep -q " /vendor " /proc/mounts; then
+    # j5xnlte: the vendor tree is on the "cache" partition; any candidate is accepted only if it looks like a vendor tree
+    for p in /dev/block/bootdevice/by-name/vendor /dev/block/by-name/vendor /dev/block/platform/*/by-name/vendor /dev/block/platform/*/*/by-name/vendor \
+             /dev/block/bootdevice/by-name/cache /dev/block/by-name/cache /dev/block/platform/*/by-name/cache /dev/block/platform/*/*/by-name/cache; do
+      [ -e "$p" ] || continue
+      mount -t ext4 -o rw "$p" /vendor 2>/dev/null || continue
+      if [ -d /vendor/bin/hw ] && [ -d /vendor/etc/init ]; then break; fi
+      umount /vendor 2>/dev/null
+    done
+  fi
+  if ! grep -q " /vendor " /proc/mounts; then
+    for d in /system_root/system/vendor /system/vendor /mnt/system/system/vendor /mnt/system/vendor; do
+      [ -d "$d/bin/hw" ] && V=$d && break
+    done
+  fi
+  [ "$V" = /vendor ] && mount -o remount,rw /vendor 2>/dev/null
+  [ "$V" != /vendor ] && mount -o remount,rw "$(dirname "$V")" 2>/dev/null
+fi
+[ -d "$V/bin/hw" ] && [ -d "$V/etc/init" ] || abort "$V does not look like a vendor tree (no bin/hw or etc/init), is it mounted?"
+touch "$V/.j5x-write-test" 2>/dev/null || abort "$V is not writable"
+rm -f "$V/.j5x-write-test"
+ui_print "vendor tree: $V"
+
+LIST=$V/etc/j5x-audiojack-installed.list
+BK=$V/.j5x-audiojack-backup
+XML=$V/etc/primary_audio_policy_configuration.xml
+
+label_like() { # $1 new file, $2 reference dir
+  [ -n "$J5_TEST_VENDOR" ] && return 0
+  ref=$(ls "$2"/* 2>/dev/null | grep -v j5x | head -1)
+  [ -n "$ref" ] && chcon --reference="$ref" "$1" 2>/dev/null
+  return 0
+}
+put() { # $1 source, $2 destination path, $3 mode, $4 owner (default 0:2000)
+  dst=$2
+  rel=${dst#$V/}
+  # back up only what was there BEFORE us: a file listed by an earlier install is ours and needs no backup
+  if [ -e "$dst" ] && [ ! -e "$BK/$rel" ] && ! grep -qx "$rel" "$LIST" 2>/dev/null; then
+    mkdir -p "$(dirname "$BK/$rel")" && cp -p "$dst" "$BK/$rel" || abort "backup of $dst failed"
+  fi
+  mkdir -p "$(dirname "$dst")"
+  cp "$1" "$dst" || abort "copy to $dst failed"
+  chmod "$3" "$dst"
+  [ -z "$J5_TEST_VENDOR" ] && chown "${4:-0:2000}" "$dst" 2>/dev/null
+  label_like "$dst" "$(dirname "$dst")"
+  cmp -s "$1" "$dst" || abort "verification of $dst failed"
+  grep -qx "$rel" "$LIST.new" 2>/dev/null || echo "$rel" >> "$LIST.new"
+  ui_print "  + $rel"
+}
+
+# adds the "Wired Headphones" sink port and route before the first </devicePorts> and </routes> (same edit as scripts/install.sh)
+edit_xml() { # $1 in, $2 out
+  d=0; r=0
+  : > "$2"
+  while IFS= read -r line; do
+    case "$line" in
+      *"</devicePorts>"*) if [ $d = 0 ]; then
+          d=1
+          {
+            echo '    <devicePort tagName="Wired Headphones" type="AUDIO_DEVICE_OUT_WIRED_HEADPHONE" role="sink">'
+            echo '      <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"'
+            echo '               samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>'
+            echo '    </devicePort>'
+          } >> "$2"
+        fi ;;
+      *"</routes>"*) if [ $r = 0 ]; then
+          r=1
+          echo '    <route type="mix" sink="Wired Headphones" sources="primary output"/>' >> "$2"
+        fi ;;
+    esac
+    printf '%s\n' "$line" >> "$2"
+  done < "$1"
+  [ $d = 1 ] && [ $r = 1 ]
+}
+
+case "$ACTION" in
+install)
+  [ -f "$W/files/bin/j5x-audiojack" ] || abort "the zip has no daemon binary"
+  [ -f "$W/files/overlay/j5xnlte-audiojack.apk" ] || abort "the zip has no overlay apk"
+  [ -f "$XML" ] || abort "$XML not found"
+  rm -f "$LIST.new"
+  [ -f "$LIST" ] && cp "$LIST" "$LIST.new"   # keep what an earlier install owns (e.g. the audio policy backup)
+  # audio policy first: it is the only edit that can fail on content, and nothing was written yet
+  if grep -q 'Wired Headphones' "$XML"; then
+    ui_print "  audio policy already has Wired Headphones, left as is"
+  else
+    edit_xml "$XML" "$W/pac.xml" || abort "audio policy has no </devicePorts> or </routes>, left untouched"
+    [ "$(grep -c 'Wired Headphones' "$W/pac.xml")" = 2 ] || abort "audio policy edit check failed, left untouched"
+    put "$W/pac.xml" "$XML" 0644 0:0
+  fi
+  put "$W/files/overlay/j5xnlte-audiojack.apk" "$V/overlay/j5xnlte-audiojack.apk" 0644
+  put "$W/files/bin/j5x-audiojack"             "$V/bin/j5x-audiojack"             0755
+  put "$W/files/etc/init/j5x-audiojack.rc"     "$V/etc/init/j5x-audiojack.rc"     0644
+  [ -f "$LIST.new" ] && mv "$LIST.new" "$LIST"
+  sync
+  ui_print "Installed. Reboot. The modem project is not touched."
+  ui_print "Remove: flash the uninstall zip (restores the original audio policy)."
+  ;;
+uninstall)
+  [ -f "$LIST" ] || abort "no $LIST: nothing installed by this zip"
+  while read -r rel; do
+    [ -n "$rel" ] || continue
+    if [ -e "$BK/$rel" ]; then cp -p "$BK/$rel" "$V/$rel" && ui_print "  restored $rel"; else rm -f "$V/$rel" && ui_print "  removed  $rel"; fi
+  done < "$LIST"
+  rm -f "$LIST"; rm -rf "$BK"
+  sync
+  ui_print "Removed."
+  ;;
+*) abort "bad zip (no action)" ;;
+esac
+exit 0

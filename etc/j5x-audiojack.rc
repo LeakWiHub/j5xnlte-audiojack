@@ -1,0 +1,10 @@
+# Follows the headset jack and switches the codec between speaker and headphones.
+service j5x-audiojack /vendor/bin/j5x-audiojack
+    class late_start
+    user root
+    group audio input
+    oneshot
+    disabled
+
+on boot
+    start j5x-audiojack

@@ -1,0 +1,22 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SDK parts
+        run: |
+          SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0" "platforms;android-35" "ndk;27.2.12479018" >/dev/null
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+      - name: Overlay APK
+        run: bash scripts/build.sh "$SDK/build-tools/35.0.0" "$SDK/platforms/android-35/android.jar" build
+      - name: Daemon
+        run: bash scripts/build-daemon.sh "$SDK/ndk/27.2.12479018" build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: j5xnlte-audiojack
+          path: |
+            build/j5xnlte-audiojack.apk
+            build/j5x-audiojack

@@ -1,0 +1,6 @@
+*.apk
+*.save
+*.zip
+build/
+j5x-audiojack
+out/
